@@ -5,3 +5,5 @@ Welcome to the abacus-develop wiki!
 upd 2026.5.4：添加了 `(AI)ABACUS 特征值求解器并行化分析报告.md` 和 `项目书outline.md`.
 
 upd 2026.5.7：共同完成了 `大作业项目书.md` 的撰写.
+
+upd 2026.5.11：完成了 `PPCG算法文档.md` 的初步撰写.
