@@ -2,7 +2,7 @@
 
 ## 一、任务背景
 
-本阶段选择的问题是实现 PPCG（Projected Preconditioned Conjugate Gradient）方法，用于优化 ABACUS 中特征值问题的迭代求解过程。特征值求解是电子结构计算中的核心步骤，尤其在平面波基组下，Hamiltonian 与波函数的乘法、残差计算和正交化会占用大量计算时间。因此，在已有 CG、BPCG 和 Davidson 方法的基础上理解原算法，再设计 PPCG 方法，是后续实现的前提。
+本阶段选择的问题是实现 PPCG（Projected Preconditioned Conjugate Gradient）方法，用于优化 ABACUS 中特征值问题的迭代求解过程。特征值求解是电子结构计算中的核心步骤，尤其在平面波基组下，Hamiltonian 与波函数的乘法、残差计算和正交化会占用大量计算时间。因此，在已有 CG、BPCG 和 Davidson 方法的基础上理解原算法，是设计 PPCG 方法的前提。
 
 目前我主要阅读了 `source_hsolver` 目录下与迭代对角化相关的代码，包括：
 
@@ -10,10 +10,11 @@
 - `diago_cg.h / diago_cg.cpp`
 - `diago_bpcg.h / diago_bpcg.cpp`
 - `diago_david.h / diago_david.cpp`
+- `diago_dav_subspace.h / diago_dav_subspace.cpp`
 - `diago_iter_assist.h / diago_iter_assist.cpp`
 - `kernels/bpcg_kernel_op.cpp`
 
-其中，`diago_bpcg.cpp` 与本题最相关，因为它已经实现了 block 形式的预条件共轭梯度方法，可以作为 PPCG 的主要参考。
+其中，`diago_bpcg.cpp` 与本题最相关，因为它已经实现了 block 形式的预条件共轭梯度方法，可以作为 PPCG 的主要参考。同时，Davidson 相关代码对理解“投影子空间”也很重要。
 
 ## 二、现有代码结构理解
 
@@ -33,7 +34,9 @@ hpsi_func : 计算 H * psi
 spsi_func : 计算 S * psi
 ```
 
-其中 `hpsi_func` 是最核心的计算步骤，因为它对应 Hamiltonian 与波函数的乘法，也是迭代法中最耗时的部分。预条件器由 `HSolverPW::update_precondition` 生成，主要和动能项 `g2kin` 有关。对于 CG 和 BPCG 方法，预条件器的形式大致为：
+其中 `hpsi_func` 是最核心的计算步骤，因为它对应 Hamiltonian 与波函数的乘法，也是迭代法中最耗时的部分。`spsi_func` 用来处理广义特征值问题中的重叠矩阵 `S`。
+
+预条件器由 `HSolverPW::update_precondition` 生成，主要和动能项 `g2kin` 有关。对于 CG 和 BPCG 方法，预条件器的形式大致为：
 
 ```text
 M = 1 + g2kin + sqrt(1 + (g2kin - 1)^2)
@@ -74,7 +77,7 @@ r = Hx - lambda Sx
 M^{-1} r
 ```
 
-这样可以让搜索方向更接近真正的误差方向，从而加快收敛。
+这样可以让搜索方向更接近误差方向，从而加快收敛。
 
 CG 方法的优点是内存占用较低，算法比较稳定；缺点是逐 band 处理，无法充分利用 block BLAS 和多能带之间的整体信息。
 
@@ -133,34 +136,97 @@ grad_i = - r_i / M + beta_i grad_old_i
 
 不过当前 BPCG 仍然存在一个限制：虽然数据结构是 block 的，但每条 band 的更新仍然主要是在二维空间 `span{psi_i, grad_i}` 内完成的，还没有真正构造更大的投影子空间。
 
-## 五、Davidson 方法的参考价值
+## 五、Davidson 方法原理
 
-`DiagoDavid` 实现的是 block-Davidson 方法。它和 PPCG 的关系不在于公式完全相同，而在于它展示了如何维护和更新一个投影子空间。
+ABACUS 中和 Davidson 有关的实现主要有两个：普通 Davidson，即 `DiagoDavid`；以及 `Diago_DavSubspace`，对应输入方法中的 `dav_subspace`。二者都属于投影子空间方法，基本思想是不断扩展一个较小的子空间，在这个子空间中求解小规模特征值问题。
 
-Davidson 的基本思想是：
+### 5.1 普通 Davidson
 
-1. 从一组初始向量构造子空间。
-2. 在子空间中求解小规模特征值问题。
-3. 根据未收敛的本征对计算残差。
-4. 对残差做预条件。
-5. 将新的方向加入子空间。
-6. 当子空间过大时重启。
-
-这和 PPCG 的思想比较接近。PPCG 也需要构造一个投影子空间，只是它通常不会让子空间一直增长，而是在每次迭代中使用：
+普通 Davidson 的实现位于 `diago_david.cpp`。它求解的问题形式是：
 
 ```text
-当前波函数 X
-预条件残差 W
-上一轮搜索方向 P
+H X = S X Lambda
 ```
 
-组成一个固定大小的子空间：
+其核心思想可以概括为：
+
+1. 先对初始波函数做 Schmidt 正交化，得到初始子空间基 `basis`。
+2. 计算：
+
+```text
+H basis
+S basis
+```
+
+3. 在当前子空间中构造小矩阵，并求解小规模特征值问题。
+4. 根据本征值变化判断哪些 band 尚未收敛。
+5. 对未收敛的 band 构造残差：
+
+```text
+r = (H - lambda S) x
+```
+
+6. 对残差做预条件，得到新的修正方向。
+7. 将新的方向正交化后加入子空间。
+8. 子空间过大时进行 refresh，用当前 Ritz 向量重启子空间。
+
+普通 Davidson 的特点是子空间会逐步增长。每次迭代只对未收敛的 band 增加新的方向，因此在收敛过程中可以避免处理已经收敛的部分。它的关键步骤是残差修正：
+
+```text
+w = M^{-1} (H - lambda S) x
+```
+
+这里的 `M` 是对 Hamiltonian 的近似对角预条件器。这个思想和 PPCG 中的预条件残差 `W` 非常接近。
+
+普通 Davidson 的优势是收敛通常比较稳健，尤其适合求解少量低能本征态；缺点是子空间维度会增长，需要定期重启，并且小矩阵对角化和正交化的开销会随子空间大小增加。
+
+### 5.2 DavSubspace 方法
+
+`Diago_DavSubspace` 是另一套 Davidson 子空间实现，代码位于 `diago_dav_subspace.cpp`。它和普通 `DiagoDavid` 的主要思想相同，但在子空间矩阵构造和小矩阵求解上更强调统一的子空间处理。
+
+在 `dav_subspace` 中，程序显式维护：
+
+```text
+psi_iter  子空间基
+hpsi      H * psi_iter
+spsi      S * psi_iter
+hcc       子空间 Hamiltonian 矩阵
+scc       子空间 overlap 矩阵
+vcc       子空间特征向量
+```
+
+每一轮迭代中，先在当前子空间中构造：
+
+```text
+H_c = V^H H V
+S_c = V^H S V
+```
+
+然后求解小规模广义特征值问题：
+
+```text
+H_c c = lambda S_c c
+```
+
+得到 Ritz 值和 Ritz 向量后，再根据未收敛的 band 构造残差和修正方向。与普通 Davidson 相比，`dav_subspace` 更明确地把 `H_c` 和 `S_c` 都作为子空间矩阵维护，因此更适合处理广义特征值问题。
+
+另外，`dav_subspace` 的小矩阵对角化后端可以选择不同实现：
+
+```text
+diag_subspace = 0 : LAPACK
+diag_subspace = 1 : Gen-ELPA
+diag_subspace = 2 : ScaLAPACK
+```
+
+这说明 `dav_subspace` 主要考虑的是当子空间矩阵较大或并行规模较大时，小矩阵对角化本身也可能成为性能瓶颈，需要使用并行对角化库。
+
+从 PPCG 的角度看，`dav_subspace` 的参考价值在于：它展示了如何构造和维护投影子空间中的 `H_c`、`S_c`，以及如何在小空间中求解广义特征值问题。PPCG 也需要类似的小空间 Rayleigh-Ritz 过程，只是 PPCG 的子空间通常固定为：
 
 ```text
 span{X, W, P}
 ```
 
-然后在这个子空间里重新求解小规模特征值问题。
+而 Davidson 的子空间则会随迭代不断扩展。
 
 ## 六、PPCG 算法设计
 
@@ -227,7 +293,7 @@ X_new = K C
 
 因此，PPCG 每次迭代不是只在单条 band 的二维空间里寻找更优方向，而是在所有 band 共同构成的投影空间中统一优化。这也是它相比 BPCG 更有潜力的地方。
 
-## 七、与现有 BPCG 的主要区别
+## 七、与现有算法的关系
 
 当前 BPCG 的更新方式可以简化理解为：
 
@@ -241,69 +307,49 @@ psi_i 在 span{psi_i, grad_i} 中更新
 X 在 span{X, W, P} 中更新
 ```
 
-也就是说，PPCG 的搜索空间更大，并且保留了上一轮方向的信息。这样做的好处是：
+普通 Davidson 的更新方式可以理解为：
 
-1. 可以更充分利用 block 中不同 band 之间的信息。
+```text
+不断扩展 basis，并在 basis 中求解投影特征值问题
+```
+
+所以 PPCG 处在 CG/BPCG 和 Davidson 之间：它保留了预条件共轭梯度中的搜索方向 `P`，同时也使用 Davidson 类似的投影子空间思想。但它不像 Davidson 那样让子空间持续增长，而是每轮主要使用 `X`、`W`、`P` 组成的小空间。
+
+这样做的好处是：
+
+1. 比逐 band 线搜索能利用更多 block 内信息。
 2. 对近简并本征值问题可能更稳定。
-3. Rayleigh-Ritz 投影更新通常比逐 band 线搜索更系统。
-4. 仍然可以保留预条件共轭梯度方法的较低内存开销。
+3. Rayleigh-Ritz 投影更新比单独二维线搜索更系统。
+4. 子空间大小相对固定，内存开销比 Davidson 的增长型子空间更容易控制。
 
-## 八、后续实现计划
+## 八、性能瓶颈分析
 
-我计划分阶段实现 PPCG。
+从现有代码和算法流程看，特征值迭代求解中的主要瓶颈集中在以下几个方面。
 
-第一阶段，先完成标准特征值问题：
+第一，`H * psi` 是最主要的计算开销。无论 CG、BPCG、Davidson 还是 PPCG，每轮迭代都需要多次调用 `hpsi_func`。在平面波基组下，这一步通常包含 FFT、局域势、非局域赝势等操作，因此是整体耗时的核心。
 
-```text
-H X = X Lambda
-```
-
-这个版本可以主要参考 `DiagoBPCG`，先不完整处理广义重叠矩阵 `S`，重点实现 `span{X, W, P}` 子空间投影。
-
-需要完成的工作包括：
-
-1. 新增 `diago_ppcg.h` 和 `diago_ppcg.cpp`。
-2. 复用 `hsolver_pw.cpp` 中已有的 `hpsi_func`。
-3. 复用当前的预条件器。
-4. 实现残差计算、预条件残差和搜索方向更新。
-5. 构造 `K = [X, W, P]`。
-6. 在小空间中对角化。
-7. 在 `hsolver_pw.cpp` 中加入 `"ppcg"` 方法选项。
-8. 增加单元测试，与 LAPACK 或现有 `cg/bpcg/dav` 结果比较。
-
-第二阶段，再扩展到广义特征值问题：
+第二，正交化和子空间矩阵构造会带来较多全局归约。比如计算：
 
 ```text
-H X = S X Lambda
+psi^H H psi
+K^H H K
+K^H S K
 ```
 
-这一阶段需要加入 `spsi_func`，并在小空间内同时构造 `H_k` 和 `S_k`。
+都需要内积和矩阵乘法。在 MPI 并行下，这些操作往往伴随 `reduce` 或通信同步。进程数增加后，通信开销会逐渐明显。
 
-第三阶段，进行性能优化，包括：
+第三，小矩阵对角化也可能成为瓶颈。对于 CG 和 BPCG，这个开销相对较小；但 Davidson 和 PPCG 都需要在投影子空间中求解小规模特征值问题。特别是 `dav_subspace` 中已经提供 LAPACK、Gen-ELPA、ScaLAPACK 等不同后端，说明当子空间维度较大时，小矩阵对角化需要并行库支持。
 
-1. 减少临时数组复制。
-2. 优化 block 矩阵乘法。
-3. 支持 MPI 并行下的测试。
-4. 比较 PPCG 与 CG、BPCG、Davidson 的迭代步数和总耗时。
+第四，内存访问和临时数组也会影响性能。BPCG、Davidson 和 PPCG 都需要保存 `psi`、`hpsi`、残差、搜索方向以及小空间矩阵。如果频繁复制或重排这些数组，会增加额外开销。GPU 情况下还要考虑 host/device 数据同步。
 
-## 九、测试思路
+第五，收敛性本身也会影响总耗时。单次迭代快并不一定总时间最短，如果迭代步数很多，总体仍然较慢。PPCG 的目标就是通过更大的投影空间减少迭代次数，但它每轮的小空间构造和对角化又比 BPCG 更贵。因此 PPCG 的性能关键在于平衡“单步开销”和“收敛步数”。
 
-测试可以参考当前已有的 `diago_bpcg_test.cpp`。基本方法是构造一个 Hermitian 矩阵，用 LAPACK 求出参考本征值，再用 PPCG 求解前若干个本征值，比较误差。
+综合来看，PPCG 的优化重点应该是减少不必要的 `H * psi` 调用、提高 block 矩阵操作效率、控制投影子空间大小，并尽量降低正交化和小矩阵对角化带来的通信开销。
 
-计划测试内容包括：
+## 九、阶段性总结
 
-1. 小规模矩阵，验证算法正确性。
-2. 中等规模随机 Hermitian 矩阵，测试收敛性。
-3. 稀疏矩阵，模拟实际 Hamiltonian 的特点。
-4. 与 `cg`、`bpcg`、`dav` 的结果对比。
-5. 统计迭代步数和运行时间。
+通过阅读现有代码，我认为 PPCG 最适合在 `DiagoBPCG` 的基础上理解和设计。当前 BPCG 已经具备 block 波函数、预条件残差、正交化和并行矩阵操作等基础，但它的核心更新仍然偏向逐 band 的二维线搜索。
 
-如果 PPCG 的结果与 LAPACK 或已有求解器在给定误差范围内一致，就可以说明算法基本正确。
+Davidson 和 `dav_subspace` 则提供了投影子空间方法的参考：通过构造小空间矩阵并进行 Rayleigh-Ritz 对角化，可以在较小维度内获得更好的 Ritz 向量。PPCG 的主要思想正是把 BPCG 的预条件共轭梯度方向和 Davidson 的投影子空间更新结合起来。
 
-## 十、阶段性总结
-
-通过阅读现有代码，我认为 PPCG 最适合在 `DiagoBPCG` 的基础上实现。当前 BPCG 已经具备 block 波函数、预条件残差、正交化和并行矩阵操作等基础，但它的核心更新仍然偏向逐 band 的二维线搜索。
-
-PPCG 的主要改进是引入 `span{X, W, P}` 投影子空间，并在该子空间中进行 Rayleigh-Ritz 对角化。这样可以更充分地利用 block 方法的优势，也更符合本题“Projected Preconditioned Conjugate Gradient”的算法思想。
-
-下一步工作是根据本文档中的设计，先实现一个标准问题版本的 `DiagoPPCG`，并通过已有测试框架验证其正确性。
+因此，PPCG 的关键是引入 `span{X, W, P}` 投影子空间，并在该子空间中进行 Rayleigh-Ritz 对角化。这样可以更充分地利用 block 方法的优势，也更符合本题“Projected Preconditioned Conjugate Gradient”的算法思想。
