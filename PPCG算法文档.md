@@ -84,6 +84,7 @@ while not converged do:
     else do:
         对 X 进行正交化*
         W:=AX-X(X^HAX)
+```
 ---
 ## 实现状态留档 (2026-05-16,feat/sq_ppcg)
 
