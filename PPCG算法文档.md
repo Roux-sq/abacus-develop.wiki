@@ -84,5 +84,90 @@ while not converged do:
     else do:
         对 X 进行正交化*
         W:=AX-X(X^HAX)
-最后再做一次 RR，得到最后的特征值和特征向量.
-```
+---
+## 实现状态留档 (2026-05-16,feat/sq_ppcg)
+
+对比例会：代码 `source/source_hsolver/diago_ppcg.cpp` vs 本文档算法描述。
+
+### 基础版本 — 已完整实现 ✅
+
+| 算法步骤 | 代码对应 | 状态 |
+|----------|----------|------|
+| 输入：A, T, k | 构造函数接收 `precondition`，`diag()` 接收 `hpsi_func`, `eigenvalue_in`, `ethr_band` | ✅ |
+| 初始化：X 正交化 | `modified_gram_schmidt` → X^H X = I | ✅ |
+| 初始 Rayleigh-Ritz | 第一轮 `rayleigh_ritz` | ✅ |
+| 3.i. W = T(AX - X(X^H A X)) | `calc_preconditioned_residual`: w_i = -T^{-1}(H - λ_i)|x_i> | ✅ |
+| 3.ii. W = (I - XX^H)W | `project_to_orthogonal_complement(psi_in, w)` | ✅ |
+| 3.iii. P = (I - XX^H)P | `project_to_orthogonal_complement(psi_in, p)` | ✅ |
+| 3.iv.1 S = [x_j, w_j, p_j] | `basis_vecs[3] = {xi, wi, pi}` | ✅ |
+| 3.iv.2 求解 3×3 特征值问题 | `solve_small_problem` → `lapack_hegvd` 求解 S^H A S c = λ S^H S c | ✅ |
+| 3.iv.3 p_j = β_j·w_j + γ_j·p_j | `axpy_vector(pnext, wi, cw); axpy_vector(pnext, pi, cp)` | ✅ |
+| 3.iv.4 x̄_j = α_j·x_j + p_j | `axpy_vector(xnew, basis_vecs[j], c)` for all j | ✅ |
+| 3.v. 正交化 X̄ → X | `modified_gram_schmidt`（每轮迭代执行 MGS） | ✅ |
+| 退出条件 | `test_error`: ||(H-λ)|x_i>|| < ethr_band[i]，跨进程 Allreduce | ✅ |
+| 最终 Rayleigh-Ritz | `rayleigh_ritz` 在循环结束后调用 | ✅ |
+
+**与文档差异说明**：
+- 文档 [1] 提出了 X 初始正交性的问题。代码通过第一轮 MGS + Rayleigh-Ritz 解决，X 从外部传入不保证正交性。
+- 文档 [3] 建议 QR 分解实现正交化。代码使用 Modified Gram-Schmidt（数学等价，数值精度稍低但更快）。后续可考虑 Cholesky QR。
+
+### 改进一：分块对角阵加速 — 未实现 ❌
+
+当前 k_i 固定为 1（逐带求解 3×3），未实现分块版本。
+
+实现要点：
+- 引入分块方案 k_i（用户可配或自适应）
+- 将 S = [X_j, W_j, P_j] 扩展为 3k_i × 3k_i 的广义特征值问题
+- 求前 k_i 个特征值/特征向量
+- P_j = W_j·C_W + P_j·C_P，X_j = X_j·C_X + P_j
+
+### 改进二：引入额外特征向量 — 未实现 ❌
+
+当前 n_band_l = k（恰好求解 k 个特征值），无额外缓冲。
+
+实现要点：
+- 求解 k' = k + l 个特征值（l ≈ 1%~5% k）
+- 收敛判定仅检查前 k 个
+- 改动涉及 init_iter 的 n_band_l 参数和收敛判定逻辑
+
+### 改进三：正交化的再考虑 — 未实现 ❌
+
+当前每轮固定执行 MGS，无周期性跳过、无 Cholesky QR、无 Taylor 展开快速正交化。
+
+实现要点：
+- **Cholesky QR**：求 R 使得 X̄^H X̄ = R^H R，然后 X̄ ← X̄ R^{-1}（在正交性较差时使用）
+- **Taylor 展开**：X̄ ← X̄(I - Y/2 + 3Y^2/8 - ...)，其中 Y = X̄^H X̄ - I（正交性较好时快速逼近）
+- **周期性正交化**：每 l 轮才执行一次正交化（论文发现 X̄ 的正交性通常保持得不错）
+- **快速判断正交性**：检测 ||X̄^H X̄ - I|| 是否超过阈值
+
+### 改进四：周期性 Rayleigh-Ritz — 已实现 ✅
+
+`diag()` 主循环中每 4 轮调用一次 `rayleigh_ritz`（`diago_ppcg.cpp:384-387`），最后再做一次。
+
+**已知局限**：Rayleigh-Ritz 旋转 psi 和 hpsi 后，p/hp 向量未同步旋转。下一轮迭代中 p 被投影到新 psi 上，但不影响最终正确性（仅略微影响收敛速度）。
+
+### 改进五：锁定已收敛的特征向量 — 未实现 ❌
+
+当前无锁定机制，所有波段始终参与迭代。
+
+实现要点：
+- 跟踪哪些波段已收敛（err[ib] < ethr_band[ib] 持续若干轮）
+- 将已收敛向量移到 X_lock
+- 迭代中通过 I - X_lock·X_lock^H 投影移除已收敛子空间
+- 需要更新 init_iter 和主循环逻辑
+
+### 其他实现备注
+
+- **GPU**：非 CPU 设备直接回退到 BPCG（`diago_ppcg.cpp:349-354`），无原生 GPU PPCG 实现。
+- **MPI**：`inner_product` 和 `calc_preconditioned_residual` 中使用 `Parallel_Reduce::reduce_pool` 跨进程求和，`test_error` 中使用 `MPI_Allreduce` 同步收敛状态。BP_WORLD 通信器由外部主程序初始化。
+- **预条件器**：由 `DiagoPPCG` 构造函数接收外部预条件器指针（不拥有内存），当前所有测试使用 HPsi 生成的随机预条件器（值 ∈ [1, 2)）。
+- **修复记录 (2026-05-16)**：`inner_product` 中 `reduce_pool(result)` 改为 `reduce_pool(&result, 1)`，因 `std::complex<float>` 的单值引用重载缺失导致链接失败。
+
+### 改进优先级建议
+
+| 优先级 | 改进项 | 理由 |
+|--------|--------|------|
+| P0 | 分块对角阵（改进一） | 对并行效率影响最大，可将 k 个串行 3×3 特征值问题合并为 s 个并行的 3k_i×3k_i 问题 |
+| P1 | 锁定已收敛特征向量（改进五） | 减少无效计算，迭代后期加速明显 |
+| P2 | 正交化优化（改进三） | 减少 MGS 开销，对大规模问题有意义 |
+| P3 | 额外特征向量（改进二） | 改善难收敛问题的鲁棒性 |
