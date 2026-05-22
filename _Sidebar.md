@@ -1,5 +1,7 @@
 * [Home Page](Home)
-* [PPCG文档](PPCG算法文档)
+* PPCG相关
+- * [PPCG文档](PPCG算法文档)
+- * [PPCG测试说明](PPCG测试说明)
 * [项目书](大作业项目书)
 * [项目要求文档](项目要求文档)
 * [算法文档_sq](ABACUS特征值求解器算法文档_sq.md)
