@@ -173,3 +173,57 @@ while not converged do:
 | P1 | 锁定已收敛特征向量（改进五） | 减少无效计算，迭代后期加速明显 |
 | P2 | 正交化优化（改进三） | 减少 MGS 开销，对大规模问题有意义 |
 | P3 | 额外特征向量（改进二） | 改善难收敛问题的鲁棒性 |
+
+---
+
+## 实现状态留档 (2026-05-20, feat/sq_ppcg_v2)
+
+在 `feat/sq_ppcg_v2` 分支上实现了此前未完成的四项改进。
+
+### 改进一：分块对角阵加速 — 已实现 ✅
+
+- `set_block_sizes(const std::vector<int>&)` 设置分块方案
+- `update_vectors_blocked()` 实现块求解（`diago_ppcg.cpp:415-560`）
+- 每块构建 3k_i×3k_i 子空间，取前 k_i 个广义特征向量
+- 向后兼容：block_sizes 为空时使用逐带求解（k_i=1）
+
+### 改进二：引入额外特征向量 — 已实现 ✅
+
+- `set_n_extra(int n)` 设置额外向量数（默认 0）
+- `n_work = n_band_l + n_extra` 控制内循环维度
+- 收敛判定仅检查前 n_band_l 个，特征值输出仅前 n_band_l 个
+- **注意**：n_extra > 0 时调用者需提供 n_work × n_basis 的 psi 缓冲区
+
+### 改进三：正交化的再考虑 — 已实现 ✅ (a + c)
+
+- **Cholesky QR**：`orth_cholesky()` 方法（`diago_ppcg.cpp:155-182`），通过 Cholesky 分解 + 三角求逆实现 QR 正交化，替代 MGS
+- **周期性正交化**：每 4 轮强制执行正交化，其余轮次通过 `check_orthonormality()` 判断（`||X^H X - I||_F < 1e-6`），正交性良好时跳过
+- Taylor 展开快速正交化（3b）未实现
+
+### 改进四：周期性 Rayleigh-Ritz — 已实现 ✅（保持不变）
+
+每 4 轮执行一次，与正交化同周期。
+
+### 改进五：锁定已收敛特征向量 — 已实现 ✅
+
+- `is_locked[]` 追踪锁定状态，`converge_count[]` 追踪连续收敛轮数
+- 连续 2 轮满足 `err[ib] <= ethr_band[ib]` 后锁定
+- 锁定波段在残差计算、子空间更新、正交投影中跳过
+- RR 包含所有波段（含 locked）保持全局正交性
+
+### 改进状态总览
+
+| 改进 | 状态 | 关键方法/成员 |
+|------|------|---------------|
+| 改进一（分块对角阵） | ✅ | `set_block_sizes()`, `update_vectors_blocked()` |
+| 改进二（额外特征向量） | ✅ | `set_n_extra()`, `n_work` |
+| 改进三 a（Cholesky QR） | ✅ | `orth_cholesky()` |
+| 改进三 b（Taylor 展开） | ❌ | — |
+| 改进三 c（周期性正交化） | ✅ | `check_orthonormality()` |
+| 改进四（周期性 RR） | ✅ | `diag()` 主循环 |
+| 改进五（锁定） | ✅ | `is_locked`, `converge_count` |
+
+### 其他变更
+
+- **benchmark 支持**：新增 `MODULE_HSOLVER_ppcg_bench` 目标、`bench_ppcg.sh`、`compare_branches.sh`
+- **文档**：新增 `PPCG优化实现报告.md`，详细记录每项改进的实现细节和使用方式
