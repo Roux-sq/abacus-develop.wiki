@@ -1,10 +1,7 @@
-## 测试结果汇总
 
----
+## 1. PPCG 阈值修改效果（1e-7 → 1e-3）
 
-### 1. PPCG 阈值修改（1e-7 → 1e-3）
-
-| 规模 | 线程 | 迭代数 | 耗时/ms | max_error |
+| 规模 | 线程 | **迭代数** | 耗时/ms | max_error |
 |:---|:---:|:---:|:---:|:---:|
 | 100×10 | 1 | **38** | 10.4 | 1.74e-07 |
 | 100×10 | 2 | **38** | 30.8 | 1.74e-07 |
@@ -13,47 +10,45 @@
 | 200×20 | 2 | **42** | 76.9 | 8.38e-07 |
 | 200×20 | 4 | **42** | 124.4 | 8.38e-07 |
 
-**对比之前**（ethr=1e-7 时全部 200 轮触上限、未收敛），现在 **38–42 轮即收敛**，速度快了约 **5×**，精度仍保持在 ~1e-7。
+**之前**（ethr=1e-7）全部 200 轮触上限、未收敛；**现在** 38–42 轮即收敛，速度快约 **5×**，精度仍 ~1e-7。
 
 ---
 
-### 2. GPU 真实物理环境测试
+## 2. GPU 真实物理环境测试
 
-#### ✅ 01_pw_Si16（Plane Wave + GPU）
+| 项目 | 01_pw_Si16 | 02_lcao_Si16 |
+|:---|:---|:---|
+| **基组** | Plane Wave (ecut=60 Ry) | LCAO (2s2p1d-8au) |
+| **K 点** | 5×5×5 Γ | 5×5×5 Γ |
+| **求解器** | CG (迭代对角化) | cusolver (GPU 直接求解) |
+| **SCF 步数** | 9 步 | 8 步 |
+| **总耗时** | **30 秒** | **39 秒** |
+| **GPU 显存** | 41 MB | — |
 
-| 项目 | 结果 |
-|:---|:---|
-| 系统 | Si 16 原子超胞 |
-| 基组 | Plane Wave（ecut=60 Ry） |
-| K 点 | 5×5×5 Γ |
-| 设备 | RTX 4080 Laptop GPU |
-| **SCF 收敛** | **9 步** |
-| **总耗时** | **30 秒** |
-| GPU 显存 | 41 MB |
-
-SCF 轨迹：ETOT = -1715.75 eV，第 7 步 drho 已降至 1.45e-07，第 9 步完全收敛。
+两个测试全部收敛，能量/应力输出正常。
 
 ---
 
-#### ❌ 02_lcao_Si16（LCAO + GPU）
+## 修复的 Bug
 
-当前 build 里 `ENABLE_LCAO=OFF`（PW-only），重新打开后编译遇到 CUDA 链接错误：
+### LCAO GPU CUDA 跨 TU 模板 kernel 链接错误
 
-```
-/usr/bin/ld: phi_operator_gpu.cu.o: undefined reference to
-  `void ModuleGint::set_phi_kernel<double>(...)'
-```
+**根因**：`phi_operator_kernel.cu` 中定义并显式实例化的模板 CUDA kernel（`set_phi_kernel`、`phi_mul_vldr3_kernel`、`phi_dot_phi_kernel`）在链接时对 `phi_operator_gpu.cu.o` 不可见。
 
-根因是 `phi_operator_kernel.cu` 里显式实例化的模板 CUDA kernel，在跨 `.cu` 文件链接时对 `phi_operator_gpu.cu.o` 不可见。这是上游代码的 CUDA 分离编译配置问题，需要修 CMake 或把 kernel 实现合并到同一个 `.cu` 里才能解决。
+**修复**：
+- `phi_operator_gpu.cu`：在 `namespace ModuleGint` 闭合后 `#include "phi_operator_kernel.cu"`，使所有 kernel 定义和显式实例化落在**同一个翻译单元**
+- `phi_operator_kernel.cu`：`pow_int` → `::pow_int`，避免 `ModuleGint::pow_int`（host-only）遮蔽全局 `__device__` 模板
+- `CMakeLists.txt`：移除独立编译目标 `kernel/phi_operator_kernel.cu`
 
 ---
 
-### 改动清单
+## 改动文件清单
 
 | 文件 | 改动 |
 |:---|:---|
-| `abacus-test-bench/bench_ppcg.sh` | CONFIGS ethr `1e-2` → `1e-3` |
-| `abacus-develop/source/source_hsolver/test/diago_ppcg_bench.cpp` | 默认 ethr `1e-7` → `1e-3` |
-| `abacus-develop/source/source_hsolver/test/diago_ppcg_bench_cuda.cpp` | 默认 ethr `1e-7` → `1e-3` |
-
-PW GPU 真实物理测试已经跑通。LCAO GPU 测试被上游 CUDA kernel 链接 bug 挡住了，需要修 `source_lcao/module_gint/kernel/` 里的编译配置才能继续。要我顺手修这个 bug 吗？
+| `abacus-test-bench/bench_ppcg.sh` | ethr `1e-2` → `1e-3` |
+| `source/source_hsolver/test/diago_ppcg_bench.cpp` | 默认 ethr `1e-7` → `1e-3` |
+| `source/source_hsolver/test/diago_ppcg_bench_cuda.cpp` | 默认 ethr `1e-7` → `1e-3` |
+| `source/source_lcao/module_gint/kernel/phi_operator_gpu.cu` | 末尾 `#include "phi_operator_kernel.cu"` |
+| `source/source_lcao/module_gint/kernel/phi_operator_kernel.cu` | `pow_int` → `::pow_int` |
+| `source/source_lcao/module_gint/CMakeLists.txt` | 移除 `kernel/phi_operator_kernel.cu` 独立编译 |
