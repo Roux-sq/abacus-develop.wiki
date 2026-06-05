@@ -1,5 +1,5 @@
 ### 测试环境
-- **分支**: `feat/hsolver-orth-refactor` (`7019422a1 Refactor hsolver orthogonalization kernels`)
+- **分支**: `feat/hsolver-orth-refactor`
 - **编译**: `abacus-develop/build`（重新编译了 `MODULE_HSOLVER_ppcg_bench`、`MODULE_HSOLVER_bpcg_bench`、`MODULE_HSOLVER_david_bench` 及 CUDA 版本）
 - **配置**: `USE_CUDA=ON`, `ENABLE_MPI=ON`
 
