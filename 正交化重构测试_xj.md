@@ -33,12 +33,3 @@
    - **PPCG (CPU)**: 11.23 s
    - **PPCG (CUDA)**: 0.98 s（相比 CPU 单线程加速约 **11.4×**）
 3. **多线程行为**：PPCG 在大规模（1000×100）下 4 线程比单线程快约 2×；BPCG 和 David 的多线程加速不明显，小矩阵甚至存在线程开销。
-
-### 输出文件
-所有原始 CSV 结果保存在 `abacus-test-bench/` 目录下：
-- `orth_ppcg.csv`
-- `orth_bpcg.csv`
-- `orth_david.csv`
-- `orth_ppcg_cuda.csv`
-
-如需进一步对比重构前后的数据（baseline）或运行 `real-scenario` 真实算例测试，请告诉我。
