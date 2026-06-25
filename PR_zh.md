@@ -1,10 +1,10 @@
-# [HSolver] PPCG 求解器 + OpenMP 并行化 + 正交化重构
+# [HSolver] PPCG 求解器（CPU/GPU）+ OpenMP + 正交化 + 诊断工具
 
 ## 概述
 
 本 PR 实现了五项对 ABACUS 哈密顿量特征值求解器模块的重大增强：
 
-1. **PPCG 求解器** — Projected Preconditioned Conjugate Gradient，支持 band-locking 和 Rayleigh-Ritz 加速
+1. **PPCG 求解器** — Projected Preconditioned Conjugate Gradient，可进行 CUDA 并行
 2. **OpenMP 并行化** — BPCG、Davidson、DavSubspace 的 band 级 OpenMP 并行
 3. **共享正交化器** — 可复用的 `DiagOrthogonalizer` 类，消除重复正交化代码
 4. **DiagoTrace** — CSV 收敛诊断追踪器，用于性能分析
@@ -18,12 +18,12 @@
 
 ### PPCG 特征值求解器
 
-新增 `DiagoPPCG` 类，实现 Projected Preconditioned Conjugate Gradient 方法：
+新增 `DiagoPPCG` 类，实现 Projected Preconditioned Conjugate Gradient 方法。通过 ABACUS 设备抽象层同时支持 CPU 和 CUDA GPU 执行：
 
 - **Band-locking**：已收敛的 band 被冻结，防止漂移并降低计算量
 - **Rayleigh-Ritz 加速**：周期性子空间对角化（每 20 次迭代），加速收敛
 - **额外缓冲 band**：额外 10% 的 band 作为收敛缓冲区，防止收敛停滞
-- **MPI band-group 分布**：locked band 仅在 root 进程；unlocked band 分布在所有 MPI rank 间
+- **MPI + CUDA 混合并行**：band-group 按 MPI rank 分布，线性代数核心由 GPU 加速
 - **子空间维度策略**：首次迭代使用 2D 子空间，之后使用 3D
 
 通过 INPUT 文件中设置 `calculation_method = "ppcg"` 选择此求解器。
