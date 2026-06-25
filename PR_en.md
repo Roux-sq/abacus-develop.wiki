@@ -1,10 +1,10 @@
-# [HSolver] PPCG solver + OpenMP parallelization + orthogonalization refactor
+# [HSolver] PPCG solver (CPU/GPU) + OpenMP + orthogonalization + diagnostics
 
 ## Summary
 
 This PR implements five major enhancements to ABACUS's Hamiltonian eigensolver module:
 
-1. **PPCG Solver** — Projected Preconditioned Conjugate Gradient with band-locking and Rayleigh-Ritz acceleration
+1. **PPCG Solver** — Projected Preconditioned Conjugate Gradient with CUDA parallelism supported
 2. **OpenMP Parallelization** — Band-level OpenMP parallelism across BPCG, Davidson, and DavSubspace
 3. **Shared Orthogonalizer** — Reusable `DiagOrthogonalizer` class, eliminating duplicated orthogonalization code
 4. **DiagoTrace** — CSV convergence diagnostic tracer for performance analysis
@@ -18,12 +18,12 @@ This PR implements five major enhancements to ABACUS's Hamiltonian eigensolver m
 
 ### PPCG Eigenvalue Solver
 
-A new `DiagoPPCG` class implementing the Projected Preconditioned Conjugate Gradient method:
+A new `DiagoPPCG` class implementing the Projected Preconditioned Conjugate Gradient method. Supports both CPU and CUDA GPU execution via ABACUS's device abstraction layer:
 
 - **Band-locking**: Converged bands are frozen to prevent drift and reduce computational cost
 - **Rayleigh-Ritz acceleration**: Periodic subspace diagonalization (every 20 iterations) accelerates convergence
 - **Extra buffer bands**: 10% additional bands act as a convergence buffer, preventing stagnation
-- **MPI band-group distribution**: Locked bands reside on root; unlocked bands are distributed across MPI ranks
+- **MPI + CUDA hybrid**: Band-group distribution across MPI ranks with GPU-accelerated linear algebra kernels
 - **Subspace dimension schedule**: 2D subspace on first iteration, 3D thereafter
 
 The solver is selected via `calculation_method = "ppcg"` in the INPUT file.
