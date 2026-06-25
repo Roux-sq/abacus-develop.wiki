@@ -1,15 +1,19 @@
-我主要负责题目 4（OpenMP 多线程加速）和题目 5（GPU 异构加速），并参与了题目 6（代码重构与模块化）、题目 7（单元测试框架）以及题目 8（效率提升与算法优化）中的部分验证与修复工作。
+我主要负责题目 4（OpenMP 多线程加速）和题目 5（GPU 异构加速），并参与了题目 3（MPI 并行优化）、题目 6（代码重构与模块化）、题目 7（单元测试框架）以及题目 8（效率提升与算法优化）中的部分验证与修复工作。
 
 ## 题目 4：OpenMP 多线程加速
 
 ### 问题分析
 
-ABACUS 的迭代特征值求解器（PPCG、BPCG、Davidson）以矩阵-向量乘积和向量操作为核心，天然适合在共享内存环境下用 OpenMP 并行。但原有实现存在几个问题：
+ABACUS 的迭代特征值求解器（PPCG、BPCG、Davidson）以矩阵-向量乘积和向量操作为核心，天然适合在共享内存环境下并行。但原有环境使用的是参考 BLAS（单线程），`gemm`/`gemv` 成为绝对瓶颈，求解器整体速度受限。
 
-1. **并行化程度不足**：部分循环没有加 OpenMP 指令，或者加了但没有根据问题规模做条件判断，导致小矩阵下线程创建开销反而拖慢性能。
-2. **`std::vector<bool>` 的线程安全问题**：PPCG 用 `std::vector<bool>` 记录每个 band 是否收敛，但 `vector<bool>` 是按位压缩存储的，多个线程同时读写不同元素时可能触发同一个底层 word 的写冲突，导致结果不确定。
-3. **缺少系统性的线程一致性验证**：不同线程数下结果是否一致，原先没有自动化测试覆盖。
-4. **测试环境噪声大**：OpenBLAS 默认自动多线程，加上 CPU governor 和省电模式，导致 benchmark 结果波动剧烈，无法客观评估 OpenMP 优化效果。
+我首先将系统 BLAS 切换到 **OpenBLAS（OpenMP variant）**，通过 `libopenblas-openmp-dev` 并设置 alternatives，使 BLAS 层自动多线程化。这一步本身带来了 1.5–2.5× 的全局加速，是 CPU 端最大的性能收益来源。
+
+但切换后也暴露出几个问题：
+
+1. **OpenBLAS 线程竞争与 benchmark 噪声**：OpenBLAS 内部线程与手动 OpenMP 线程会竞争 CPU，尤其在小矩阵下线程池创建/调度开销导致结果波动可达 ±10–20%；多组 benchmark 同时跑时还会互相抢占，造成系统性偏差。
+2. **并行化程度不足**：求解器自身的非 BLAS 循环（收敛判断、特征值拷贝、预处理等）很多没有加 OpenMP 指令，或者加了但没有根据问题规模做条件判断，小矩阵下线程创建开销反而拖慢性能。
+3. **`std::vector<bool>` 的线程安全问题**：PPCG 用 `std::vector<bool>` 记录每个 band 是否收敛，但 `vector<bool>` 是按位压缩存储的，多个线程同时读写不同元素时可能触发同一个底层 word 的写冲突，导致结果不确定。
+4. **缺少系统性的线程一致性验证**：不同线程数下结果是否一致，原先没有自动化测试覆盖。
 
 ### 解决方式
 
@@ -32,9 +36,9 @@ PPCG 中将收敛锁标志从 `std::vector<bool>` 改为 `std::vector<char>`。`
 
 **4. 规范化 benchmark 测试环境**
 
-为了真实反映 OpenMP 代码本身的加速效果，而不是被 BLAS 后端或 CPU 调度策略干扰，我统一了测试环境：
+切换到 OpenBLAS 后，为了真实反映 OpenMP 代码本身的加速效果，而不是被 OpenBLAS 内部线程或 CPU 调度策略干扰，我统一了测试环境：
 - 设置 `OMP_NUM_THREADS` 为指定线程数。
-- 设置 `OPENBLAS_NUM_THREADS=1`，关闭 OpenBLAS 自动多线程。
+- 设置 `OPENBLAS_NUM_THREADS=1`，关闭 OpenBLAS 自动多线程，避免其内部线程与 OpenMP 线程竞争。
 - benchmark 串行执行，避免多组测试同时抢占 CPU。
 - 固定 CPU 频率或关闭省电模式，减少 governor 带来的抖动。
 
@@ -42,9 +46,10 @@ PPCG 中将收敛锁标志从 `std::vector<bool>` 改为 `std::vector<char>`。`
 
 ### 效果
 
+- 切换到 OpenBLAS 后，求解器整体获得 1.5–2.5× 加速（例如 PPCG 62s→41s，BPCG 3.3s→1.3s，Davidson 5.1s→2.3s，1000×100 规模），这是 CPU 端最大收益来源。
 - 在 2000×100 等中等规模上，BPCG 和 Davidson 的多线程扩展性明显改善。
 - OpenMP 一致性测试通过，说明并行化没有破坏数值正确性。
-- 规范化环境后，历史数据中 ±2.4 倍的波动被消除，同规模多次测试结果偏差控制在 5% 以内。
+- 关闭 OpenBLAS 自动多线程并串行执行 benchmark 后，历史数据中 ±2.4 倍的波动被消除，同规模多次测试结果偏差控制在 5% 以内。
 
 ---
 
@@ -100,9 +105,15 @@ conda 自带的 binutils `ld` 版本较新，和系统 OpenMPI 链接时会出�
 
 ---
 
-## 题目 6/7/8 的相关工作
+## 题目 3/6/7/8 的相关工作
 
 除了题目 4 和 5，我的工作中还涉及其他几个题目的部分内容。
+
+**MPI 并行优化（题目 3）**：在阶段 1 中对 BPCG 和 Davidson 的 MPI 通信热点做了 profiling 和优化。
+- BPCG 的 `line_minimize_with_block_op`、`calc_grad_with_block_op` 和 `normalize_op` 原本对 `norms`、`epsilos`、`errs`、`betas` 等数组逐 band 调用 `Parallel_Reduce::reduce_pool`，每次只规约一个标量，产生大量 `MPI_Allreduce` latency。我将其合并为数组合约规约，把多次单元素 reduce 合并为一次数组 reduce。
+- Davidson 的 `diag_zhegvx` 原本用 `nband` 次单独 `MPI_Bcast` 广播特征向量 `vcc`，我将其合并为一次对整个 `vcc` 数组的广播。
+- 在 Davidson 的三大通信热点插入 timer，统计通信占比，验证优化效果。
+- 这些优化使 Davidson np=4 时通信占比从 3.38% 降到 0.89%，np=2 时从 2.41% 降到 0.45%。
 
 **代码重构与模块化（题目 6）**：在验证 `hsolver-orth-refactor` 正交化重构时，我发现重构虽然把正交化逻辑抽到统一内核 `DiagOrthogonalizer` 中，但 Davidson 的 `cal_grad` 和 `diag_once` 中原有的 batch `gemm`/`gemv` 优化以及 `planSchmidtOrth` 动态调度被误删，导致性能明显回退。我恢复了这些优化，既保留了统一内核的可维护性，又保留了原始性能。
 
